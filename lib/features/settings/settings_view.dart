@@ -8,8 +8,10 @@ import '../../app/models.dart';
 import '../../core/ssh/known_host_repository.dart';
 import '../../core/ssh/known_hosts_controller.dart';
 import '../../core/ssh/ssh_models.dart';
+import '../../core/session/ssh_session_registry.dart';
 import '../../core/terminal/terminal_input.dart';
 import '../../ui/settings_tiles.dart';
+import '../../ui/text_prompt_dialog.dart';
 import '../agent/data/agent_session_repository.dart';
 import '../agent/data/agent_settings_repository.dart';
 import '../agent/presentation/agent_settings_section.dart';
@@ -20,6 +22,7 @@ import 'about_section.dart';
 class SettingsView extends StatelessWidget {
   const SettingsView({
     required this.settings,
+    required this.sessions,
     required this.knownHosts,
     required this.agentSettings,
     required this.agentSessions,
@@ -32,6 +35,10 @@ class SettingsView extends StatelessWidget {
   });
 
   final AppSettings settings;
+
+  /// Read to tell the user when 后台保持连接 is on but Android refuses the
+  /// ongoing notification, so the switch is not actually in effect.
+  final SshSessionRegistry sessions;
   final KnownHostRepository knownHosts;
   final AgentSettingsRepository agentSettings;
   final AgentSessionRepository agentSessions;
@@ -173,6 +180,26 @@ class SettingsView extends StatelessWidget {
               (value) =>
                   onSettingsChanged(settings.copyWith(globalWakeLock: value)),
             ),
+            _toggle(
+              context,
+              Icons.cloud_sync_rounded,
+              '后台保持连接',
+              '常驻通知 + 前台服务，退到后台后会话继续保持',
+              settings.backgroundService,
+              (value) => onSettingsChanged(
+                settings.copyWith(backgroundService: value),
+              ),
+            ),
+            // Android will not run a foreground service without its
+            // notification, so a denied permission means the switch is on but
+            // does nothing: say so rather than let it look effective.
+            if (settings.backgroundService &&
+                sessions.notificationPermissionMissing)
+              SettingsRow(
+                icon: Icons.notifications_off_rounded,
+                label: '后台保持连接未生效',
+                hint: '系统未授予通知权限，无法显示常驻通知。请在系统设置中允许 Shelly 发送通知。',
+              ),
             SettingsRow(
               icon: Icons.key_rounded,
               label: 'SSH 密钥',
@@ -192,6 +219,42 @@ class SettingsView extends StatelessWidget {
               null,
               settings.sound,
               (value) => onSettingsChanged(settings.copyWith(sound: value)),
+            ),
+          ],
+        ),
+        SettingsSection(
+          label: 'tmux',
+          children: [
+            _toggle(
+              context,
+              Icons.dashboard_customize_outlined,
+              '自动接入 tmux',
+              '连接后接入 tmux 会话，断线重连回到原来的工作现场',
+              settings.tmuxAuto,
+              (value) => onSettingsChanged(settings.copyWith(tmuxAuto: value)),
+            ),
+            _toggle(
+              context,
+              Icons.list_alt_rounded,
+              '多会话时询问',
+              '远端已有会话时先选择，关闭则直接使用默认会话名',
+              settings.tmuxShowSelector,
+              (value) =>
+                  onSettingsChanged(settings.copyWith(tmuxShowSelector: value)),
+            ),
+            SettingsRow(
+              icon: Icons.badge_outlined,
+              label: '默认会话名',
+              hint: settings.tmuxSessionName,
+              onTap: () async {
+                final name = await _editSessionName(
+                  context,
+                  settings.tmuxSessionName,
+                );
+                if (name != null) {
+                  onSettingsChanged(settings.copyWith(tmuxSessionName: name));
+                }
+              },
             ),
           ],
         ),
@@ -324,6 +387,18 @@ class _ThemeSegment extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Asks for the tmux session name used when creating a session. Returns null
+/// when the dialog is dismissed or cleared, which leaves the stored name alone.
+Future<String?> _editSessionName(BuildContext context, String current) async {
+  final name = await promptForText(
+    context,
+    title: '默认 tmux 会话名',
+    initial: current,
+    hint: 'shelly',
+  );
+  return name == null || name.isEmpty ? null : name;
 }
 
 Future<List<TerminalExtraKey>?> _showExtraKeys(

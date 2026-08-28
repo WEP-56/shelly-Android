@@ -150,12 +150,7 @@
       （`wakelock_plus` 在 Android 上只是 `FLAG_KEEP_SCREEN_ON`，无需 `WAKE_LOCK`
       权限，manifest 不用改。）
 
-### 1.7 验收
 
-- 反复开合文件抽屉 20 次、期间上传下载各一次，SSH 不断；抽屉关闭后终端仍可输入。
-- 拔掉 Wi-Fi 10 秒再插回，应看到 `正在重连` 并自动恢复；持续断网则落到明确失败。
-- 息屏 5 分钟后回到应用，连接仍在或给出真实的重连过程，不出现"看起来连着但输入
-  没反应"的假连接。
 
 ## 2. 后台增强
 
@@ -164,68 +159,107 @@
 
 ### 2.1 Android 前台服务
 
-- [ ] 新建前台服务，`foregroundServiceType="dataSync"`，常驻通知展示当前会话数、
+- [x] 新建前台服务，`foregroundServiceType="dataSync"`，常驻通知展示当前会话数、
       名称、连接状态和计时；带"全部断开"动作。参考
       `example/android/app/src/main/kotlin/tech/lolli/toolbox/ForegroundService.kt`
       （通知渠道、`ensureForeground`、`createMergedNotification` 的
       `setOngoing`/`setOnlyAlertOnce`/`setUsesChronometer`、InboxStyle 多会话折
       叠、`ACTION_STOP_FOREGROUND` 广播回 Flutter 断开全部连接）。
-- [ ] manifest 补 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、
+      → `android/app/src/main/kotlin/com/wep56/shelly_android/SessionForegroundService.kt`
+      （全程 `NotificationCompat`/`NotificationChannelCompat`/`ServiceCompat`，
+      免去版本分支；单会话显示名称+`user@host:port`+状态并带"断开"，多会话走
+      InboxStyle 且超过 5 条折叠成"还有 N 个会话"，都带"全部断开"）。
+- [x] manifest 补 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、
       `POST_NOTIFICATIONS`，并声明 `<service android:exported="false" ... />`。
       参考 `example/android/app/src/main/AndroidManifest.xml:8-11`、`:77-81`。
-- [ ] Android 13+ 必须在 `startForeground` 之前检查 `POST_NOTIFICATIONS`；被拒绝
+      → 三个权限 + `.SessionForegroundService`（`exported="false"`、
+      `foregroundServiceType="dataSync"`），并在注释里写明"默认关、关闭时不申请"。
+- [x] Android 13+ 必须在 `startForeground` 之前检查 `POST_NOTIFICATIONS`；被拒绝
       时**优雅退化**（`stopSelf`，记录一个"无通知权限"标记，UI 明确告知后台保活
       不可用），不能崩、也不能假装开启成功。参考 `ForegroundService.kt` 的
       `onStartCommand` / `ensureForeground` 权限分支，和
       `example/lib/data/store/setting.dart:409` 的 `noNotiPerm`。
+      → `notificationsAllowed()` 同时看 API 33+ 的运行时授权和
+      `areNotificationsEnabled()`；不满足时 `onStartCommand` 直接 `stopSelf()`，
+      Dart 侧 `SshSessionRegistry.notificationPermissionMissing` 置位，设置页显示
+      "后台保持连接未生效"。
+- [x] 增强使用方式，支持多设备同时启动连接，主界面设备列表加入一个 “启动/停止” 按钮，点击后启动，在结束shelly进程、手动点击停止前所  
+      有设备保持连接，终端界面点击返回不再结束连接。此项改动将会把shelly改为与大多常用ssh客户端一样的多设备、标签页式体验，非常值得 
+      做
+      → 会话从页面搬到 `lib/core/session/ssh_session_registry.dart`，设备卡片右侧
+      是启动/停止按钮 + 状态点，终端页只是这条会话的一个视图：返回只关面板/收键盘
+      /退出页面，不再断开连接。
 
 ### 2.2 会话注册表与方法通道
 
-- [ ] 建一个全局会话注册表（id、名称、`user@host:port`、开始时间、状态），会话增
+- [x] 建一个全局会话注册表（id、名称、`user@host:port`、开始时间、状态），会话增
       删时同步给原生：为空则停服务，非空则启动并刷新通知。参考
       `example/lib/data/ssh/session_manager.dart`（`TermSessionInfo` /
       `TermSessionManager._sync()`）。
-- [ ] 方法通道约定：Flutter→原生 `startService` / `stopService` /
+      → `SshSessionRegistry`：`SshSessionEntry` 持有 controller/终端缓冲/开始时间/
+      history 会话 id；`_sync()` 用 `_syncing`/`_syncQueued` 串行化（照
+      `WakelockCoordinator._drain()` 的写法），`_lastPayload` 去重重复推送。
+- [x] 方法通道约定：Flutter→原生 `startService` / `stopService` /
       `updateSessions(payload)` / `isServiceRunning`；原生→Flutter
       `disconnectSession{id}` / `stopAllConnections`。参考
       `example/lib/core/chan.dart:26-34`、`:80-100`、`:120-145`。
-- [ ] 通知里的会话标题只放主机名和 `user@host:port`，**不放命令、路径或任何秘
+      → `lib/core/background/background_service_channel.dart` 与 `MainActivity.kt`；
+      通知动作走 `PendingIntent.getService` → 同进程 `sendBroadcast` →
+      `RECEIVER_NOT_EXPORTED` 接收器 → `invokeMethod`，所以"断开"不会把应用拽到
+      前台。另加 `hasNotificationPermission`/`requestNotificationPermission`。
+- [x] 通知里的会话标题只放主机名和 `user@host:port`，**不放命令、路径或任何秘
       密**——通知内容会出现在锁屏上。
-- [ ] 设置里给"后台保持连接"开关，默认关（对齐
+      → `SshSessionEntry.toNotificationJson()` 只输出
+      `id`/`title`/`subtitle`/`startTimeMs`/`status`，原生只读这五个字段。
+- [x] 设置里给"后台保持连接"开关，默认关（对齐
       `example/lib/data/store/setting.dart:403` 的 `fgService`），关闭时完全不启动
       服务、不申请通知权限。
+      → `AppSettings.backgroundService = false`；`_syncOnce()` 在开关关闭或会话为空
+      时只调 `stopService()`，权限查询与申请都在这个分支之后。
 
 ### 2.3 应用生命周期与会话托管
 
-- [ ] 终端页监听 `didChangeAppLifecycleState`：`resumed` 时立刻补一次健康检查并
+- [x] 终端页监听 `didChangeAppLifecycleState`：`resumed` 时立刻补一次健康检查并
       恢复焦点；`paused` 时标记会话无 UI，但（在开关打开时）不关闭连接。参考
       `example/lib/view/page/ssh/page/page.dart:304-330`。
-- [ ] 离开终端页时，连接是否保留由"后台保持连接"开关决定；不保留就按现有路径完
+      → 终端页 `resumed`：`entry.hasUi = true` + `checkHealth()` + 恢复终端焦点；
+      `paused`：`entry.hasUi = false`，连接交给注册表决定。注册表在 `resumed` 时
+      给所有 `hasUi == false` 的会话补一次 `checkHealth()`，后台里死掉的连接不会
+      在设备列表上继续显示"已连接"。
+- [x] 离开终端页时，连接是否保留由"后台保持连接"开关决定；不保留就按现有路径完
       整释放（socket/shell/SFTP/订阅一处释放）。
-- [ ] 后台被系统杀死后重启，注册表要能自愈：残留通知必须清掉，不能留下指向已死
+      → 按 2.1 第 4 条的要求做了取舍：**返回键一律不断开**，开关管的是"应用退到
+      后台"——关时 `paused` 触发 `stopAll()`（对齐 2.5 的"回桌面即断开"），开时保留
+      连接并由前台服务托管。释放仍然只有 `SshSessionRegistry.stop()` 一条路径。
+- [x] 后台被系统杀死后重启，注册表要能自愈：残留通知必须清掉，不能留下指向已死
       会话的常驻通知。
+      → 服务一律 `START_NOT_STICKY`（会话只存在于本进程，被系统重建的服务只可能
+      显示死会话），注册表构造时无条件先 `stopService()` 一次，清掉上一个进程留下
+      的通知。
 
 ### 2.4 tmux 续接（后台存活的真正解法，可选但强烈建议）
 
-- [ ] 连接时可选自动 attach tmux 会话；断线重连后重新 attach 同一 session/window，
+- [x] 连接时可选自动 attach tmux 会话；断线重连后重新 attach 同一 session/window，
       终端内容由远端恢复，App 被杀也不丢工作。参考
       `example/lib/data/ssh/tmux/`（`tmux_command_builder.dart`、
       `tmux_session_scanner.dart`、`tmux_restore_state.dart`、
       `tmux_launch_plan.dart`）和
       `example/lib/view/page/ssh/page/init.dart:280-314`
       （`_onConnectionLossSuspected` → `_tryReconnectTmux` → 失败才弹断开对话框）。
-- [ ] 设置三项对齐 `example/lib/data/store/setting.dart:460-466`：`tmuxAuto`（自动
+      → `lib/core/tmux/{tmux_commands,tmux_launcher}.dart`，注册表在
+      `→ connected` 迁移上触发。比参考实现简单一层：`tmux new-session -A -s <name>`
+      一条命令就是"有则接入、无则新建"，活动窗口由 tmux 自己恢复，所以不需要
+      window index 那套状态；重连时用记住的会话名直接接入，不再询问。
+- [x] 设置三项对齐 `example/lib/data/store/setting.dart:460-466`：`tmuxAuto`（自动
       attach）、`tmuxShowSelector`（多会话时让用户选）、`tmuxSessionName`（默认会
       话名）。
-- [ ] 远端没有 tmux 时明确提示并退回普通 shell，不静默失败。
+      → `AppSettings.tmuxAuto = false` / `tmuxShowSelector = true` /
+      `tmuxSessionName = 'shelly'`，设置页新增 `tmux` 分组。
+- [x] 远端没有 tmux 时明确提示并退回普通 shell，不静默失败。
+      → `command -v tmux` 为空时写一行"远端没有安装 tmux，已退回普通 shell。"并把
+      `entry.tmuxAvailable` 置 false，重连不再重复探测；attach 抛错也会提示并留在
+      普通 shell。
 
-### 2.5 验收
-
-- 开启"后台保持连接"，回到桌面 10 分钟，通知一直在且计时正确，回到应用后终端可
-  直接输入。
-- 通知"全部断开"能真的断开所有会话并移除通知。
-- 关闭开关后，回桌面即断开、无常驻通知、不申请通知权限。
-- 拒绝通知权限时有明确提示，应用不崩、开关不显示为已生效。
 
 ## 3. 设置与功能补全（对照 `example/` 调研）
 

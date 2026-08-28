@@ -3,12 +3,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/security/app_lock_settings.dart';
+import '../core/session/ssh_session_registry.dart';
+import '../core/ssh/ssh_models.dart';
 import '../core/storage/app_services.dart';
 import '../core/storage/settings_repository.dart';
 import '../core/system/wakelock_coordinator.dart';
+import '../core/tmux/tmux_commands.dart';
+import '../core/tmux/tmux_launcher.dart';
 import '../features/home/home_shell.dart';
 import '../features/security/application/app_lock_controller.dart';
 import '../features/security/presentation/app_lock_gate.dart';
+import '../ui/host_key_prompt.dart';
+import '../ui/tmux_session_sheet.dart';
 import 'app_theme.dart';
 import 'models.dart';
 
@@ -23,9 +29,14 @@ class ShellyApp extends StatefulWidget {
 
 class _ShellyAppState extends State<ShellyApp> {
   final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+
+  /// Lets the session registry show the host-key and tmux prompts, which now
+  /// belong to sessions rather than to whatever page happens to be on screen.
+  final _navigatorKey = GlobalKey<NavigatorState>();
   ThemePreference _themePreference = ThemePreference.system;
   AppSettings _settings = const AppSettings();
   AppServices? _services;
+  SshSessionRegistry? _sessions;
   Object? _startupError;
   bool _loading = true;
   int _settingsRevision = 0;
@@ -57,6 +68,7 @@ class _ShellyAppState extends State<ShellyApp> {
     AppServices? services;
     try {
       services = widget.services ?? await AppServices.open();
+      final opened = services;
       final settings = await services.settings.loadSettings();
       final theme = await services.settings.loadTheme();
       if (!mounted) {
@@ -64,7 +76,14 @@ class _ShellyAppState extends State<ShellyApp> {
         return;
       }
       setState(() {
-        _services = services;
+        _services = opened;
+        _sessions = SshSessionRegistry(
+          connections: opened.sshConnections,
+          history: opened.history,
+          promptForHostTrust: _promptForHostTrust,
+          tmux: TmuxLauncher(prompt: _promptForTmuxSession),
+          settings: settings,
+        );
         _settings = settings;
         _themePreference = theme;
         _loading = false;
@@ -87,9 +106,34 @@ class _ShellyAppState extends State<ShellyApp> {
   @override
   void dispose() {
     WakelockCoordinator.instance.release(this);
+    _sessions?.dispose();
     _lock.dispose();
     if (widget.services == null) unawaited(_services?.close());
     super.dispose();
+  }
+
+  /// Both prompts belong to a session, not to a page, so they are shown through
+  /// the root navigator. Without one there is no way to ask, and an unanswered
+  /// host-key challenge must never be treated as trust.
+  Future<bool> _promptForHostTrust(HostKeyChallenge challenge) async {
+    final context = _navigatorKey.currentContext;
+    if (context == null) return false;
+    return promptForHostKeyTrust(context, challenge);
+  }
+
+  Future<String?> _promptForTmuxSession(
+    HostProfile host,
+    List<TmuxSessionInfo> sessions,
+    String defaultName,
+  ) async {
+    final context = _navigatorKey.currentContext;
+    if (context == null) return null;
+    return showTmuxSessionSheet(
+      context,
+      host: host,
+      sessions: sessions,
+      defaultName: defaultName,
+    );
   }
 
   /// Claims the app-wide screen wakelock on behalf of the global setting.
@@ -105,6 +149,7 @@ class _ShellyAppState extends State<ShellyApp> {
     return MaterialApp(
       title: 'Shelly',
       scaffoldMessengerKey: _messengerKey,
+      navigatorKey: _navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: ShellyTheme.light(),
       darkTheme: ShellyTheme.dark(),
@@ -119,6 +164,7 @@ class _ShellyAppState extends State<ShellyApp> {
           ? _StartupErrorView(onRetry: _initialize)
           : HomeShell(
               services: _services!,
+              sessions: _sessions!,
               themePreference: _themePreference,
               settings: _settings,
               appLock: _lock,
@@ -140,6 +186,7 @@ class _ShellyAppState extends State<ShellyApp> {
     final revision = ++_settingsRevision;
     setState(() => _settings = value);
     _lock.applySettings(value.lock);
+    _sessions?.applySettings(value);
     _syncGlobalWakeLock();
     unawaited(_persistSettings(value, previous, revision));
   }
@@ -182,6 +229,7 @@ class _ShellyAppState extends State<ShellyApp> {
       if (_settingsRevision == revision) {
         setState(() => _settings = previous);
         _lock.applySettings(previous.lock);
+        _sessions?.applySettings(previous);
         _syncGlobalWakeLock();
       }
       _message(error.message);

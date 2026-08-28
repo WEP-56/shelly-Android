@@ -179,7 +179,7 @@ class SshSessionController extends ChangeNotifier {
           SshConnectionEventKind.reconnect,
           '第 $_reconnectAttempt 次自动重连成功',
         );
-        _emitNotice('已重新连接。');
+        emitNotice('已重新连接。');
         _reconnectAttempt = 0;
       }
       if (_keepAlive) _health.start();
@@ -536,9 +536,9 @@ class SshSessionController extends ChangeNotifier {
 
   /// Writes a locally generated line into the terminal.
   ///
-  /// Used only for reconnect notices, so the user can see what happened without
-  /// the scrollback being cleared.
-  void _emitNotice(String text) {
+  /// Used for reconnect notices and the tmux launcher's "远端没有 tmux" message,
+  /// so the user can see what Shelly did without the scrollback being cleared.
+  void emitNotice(String text) {
     if (_disposed || _outputController.isClosed) return;
     _outputController.add('\r\n\x1b[33m[Shelly] $text\x1b[0m\r\n');
   }
@@ -592,7 +592,7 @@ class SshSessionController extends ChangeNotifier {
       error: error,
     );
     if (_canAutoReconnect(failure)) {
-      _emitNotice('$message正在自动重连…');
+      emitNotice('$message正在自动重连…');
       _scheduleReconnect(failure);
     } else {
       _enterFailed(failure);
@@ -658,7 +658,7 @@ class SshSessionController extends ChangeNotifier {
             cause: failure.cause,
           )
         : failure;
-    if (exhausted) _emitNotice('自动重连失败，已停止重试。');
+    if (exhausted) emitNotice('自动重连失败，已停止重试。');
     _record(
       SshConnectionEventKind.failure,
       _failure!.message,

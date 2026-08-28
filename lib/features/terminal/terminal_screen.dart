@@ -3,12 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
-import 'package:uuid/uuid.dart';
 
 import '../../app/app_theme.dart';
 import '../../app/models.dart';
 import '../../core/security/app_lock_settings.dart';
-import '../../core/ssh/ssh_connection_factory.dart';
+import '../../core/session/ssh_session_registry.dart';
 import '../../core/ssh/ssh_models.dart';
 import '../../core/ssh/ssh_session_controller.dart';
 import '../../core/system/wakelock_coordinator.dart';
@@ -30,12 +29,16 @@ import 'extra_keys_bar.dart';
 import 'connection_diagnostics_sheet.dart';
 import 'terminal_drawers.dart';
 
+/// A view onto one session in [SshSessionRegistry].
+///
+/// The session, its terminal buffer and its command history are owned by the
+/// registry, so leaving this page keeps the shell running and coming back shows
+/// the same scrollback. Only the SFTP transfer queue and the Agent panel belong
+/// to the page.
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({
-    required this.server,
-    required this.connectionFactory,
-    required this.keepAlive,
-    required this.autoReconnect,
+    required this.entry,
+    required this.sessions,
     required this.terminalWakeLock,
     required this.fontSize,
     required this.cursorBlink,
@@ -48,10 +51,11 @@ class TerminalScreen extends StatefulWidget {
     super.key,
   });
 
-  final HostProfile server;
-  final SshConnectionFactory connectionFactory;
-  final bool keepAlive;
-  final bool autoReconnect;
+  final SshSessionEntry entry;
+
+  /// Watched so the page leaves when its session is stopped from elsewhere —
+  /// the device list or the notification's 断开 action.
+  final SshSessionRegistry sessions;
 
   /// Keeps the screen awake while this page is in the foreground. With the
   /// screen off Dart timers stall, so the heartbeat stops and the server drops
@@ -76,8 +80,6 @@ class _TerminalScreenState extends State<TerminalScreen>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   final _terminalFocus = FocusNode();
   late final TerminalController _terminalController;
-  late final SshSessionController _session;
-  late final TerminalSessionAdapter _terminal;
   late final SftpTransferController _transfers;
   late final AgentController _agent;
   bool _menuOpen = false;
@@ -88,28 +90,25 @@ class _TerminalScreenState extends State<TerminalScreen>
   /// balanced even when the panel is opened twice in a row.
   bool _agentSurfaceMarked = false;
   String? _lastPendingApprovalId;
-  final String _historySessionId = const Uuid().v4();
+
+  HostProfile get _server => widget.entry.host;
+  SshSessionController get _session => widget.entry.session;
+  TerminalSessionAdapter get _terminal => widget.entry.terminal;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _terminalController = TerminalController(vsync: this);
-    _session = SshSessionController(
-      host: widget.server,
-      factory: widget.connectionFactory,
-      promptForHostTrust: _promptForHostKey,
-      keepAlive: widget.keepAlive,
-      autoReconnect: widget.autoReconnect,
-    )..addListener(_onSessionChanged);
-    _terminal = TerminalSessionAdapter(
-      session: _session,
-      onInputError: _handleTerminalInputError,
-      onCommandSubmitted: _recordCommand,
-    )..addListener(_onTerminalChanged);
+    widget.entry.hasUi = true;
+    _session.addListener(_onSessionChanged);
+    _terminal
+      ..onInputError = _handleTerminalInputError
+      ..addListener(_onTerminalChanged);
+    widget.sessions.addListener(_onRegistryChanged);
     _transfers = SftpTransferController(sshSession: _session);
     _agent = AgentController(
-      host: widget.server,
+      host: _server,
       session: _session,
       adapter: _terminal,
       settings: widget.agentSettings,
@@ -119,8 +118,7 @@ class _TerminalScreenState extends State<TerminalScreen>
     unawaited(_agent.load());
     _syncWakeLock();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(_session.connect());
+      if (mounted) _terminalFocus.requestFocus();
     });
   }
 
@@ -140,13 +138,15 @@ class _TerminalScreenState extends State<TerminalScreen>
     _agent
       ..removeListener(_onAgentChanged)
       ..dispose();
+    _transfers.dispose();
+    widget.sessions.removeListener(_onRegistryChanged);
+    // The session and its terminal belong to the registry and keep running; only
+    // this page's hooks into them are released.
     _terminal
       ..removeListener(_onTerminalChanged)
-      ..dispose();
-    _transfers.dispose();
-    _session
-      ..removeListener(_onSessionChanged)
-      ..dispose();
+      ..onInputError = null;
+    _session.removeListener(_onSessionChanged);
+    widget.entry.hasUi = false;
     _terminalController.dispose();
     _terminalFocus.dispose();
     super.dispose();
@@ -170,11 +170,26 @@ class _TerminalScreenState extends State<TerminalScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     _syncWakeLock(lifecycle: state);
+    if (state == AppLifecycleState.paused) {
+      // The session stays open (the registry decides that), but nothing is
+      // watching it, so it is marked as having no UI.
+      widget.entry.hasUi = false;
+      return;
+    }
     if (state != AppLifecycleState.resumed) return;
+    widget.entry.hasUi = true;
     // Timers stall while the app is backgrounded or the screen is off, so the
     // periodic heartbeat may have missed the moment the link died. Probe once
     // immediately instead of showing a connected shell that eats every key.
     unawaited(_session.checkHealth());
+    if (!_agentInputFocused) _terminalFocus.requestFocus();
+  }
+
+  /// Leaves the page when the session is stopped from somewhere else — the
+  /// device list's 停止 button, or the notification's 断开/全部断开 actions.
+  void _onRegistryChanged() {
+    if (!mounted || widget.sessions.contains(widget.entry.id)) return;
+    Navigator.of(context).pop();
   }
 
   void _onTerminalChanged() {
@@ -212,7 +227,7 @@ class _TerminalScreenState extends State<TerminalScreen>
     return PopScope<void>(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) unawaited(_requestExit());
+        if (!didPop) _requestExit();
       },
       child: Scaffold(
         resizeToAvoidBottomInset: true,
@@ -284,7 +299,7 @@ class _TerminalScreenState extends State<TerminalScreen>
           const SizedBox(width: 4),
           ShellyIconButton(
             icon: Icons.arrow_back_rounded,
-            tooltip: '断开连接',
+            tooltip: '返回',
             onPressed: _requestExit,
           ),
           Expanded(
@@ -318,7 +333,7 @@ class _TerminalScreenState extends State<TerminalScreen>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        widget.server.name,
+                        _server.name,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 13,
@@ -348,7 +363,7 @@ class _TerminalScreenState extends State<TerminalScreen>
                     setState(() => _menuOpen = false);
                     await showFilesDrawer(
                       context,
-                      widget.server,
+                      _server,
                       session: _session,
                       transfers: _transfers,
                     );
@@ -462,7 +477,7 @@ class _TerminalScreenState extends State<TerminalScreen>
               const SizedBox(height: 7),
               Text(
                 failure?.message ??
-                    '${widget.server.host}:${widget.server.port} · ${widget.server.username}',
+                    '${_server.host}:${_server.port} · ${_server.username}',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: colors.onSurface3,
@@ -578,11 +593,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   }
 
   Future<void> _showDiagnostics() {
-    return showConnectionDiagnostics(
-      context,
-      host: widget.server,
-      session: _session,
-    );
+    return showConnectionDiagnostics(context, host: _server, session: _session);
   }
 
   String _failureStageLabel(SshFailureStage stage) => switch (stage) {
@@ -596,107 +607,6 @@ class _TerminalScreenState extends State<TerminalScreen>
     SshFailureStage.session => 'SSH 会话',
   };
 
-  Future<bool> _promptForHostKey(HostKeyChallenge challenge) async {
-    if (!mounted) return false;
-    return await showDialog<bool>(
-          context: context,
-          barrierDismissible: false,
-          builder: (context) => PopScope<void>(
-            canPop: false,
-            child: AlertDialog(
-              title: Text(challenge.isChanged ? '主机密钥已变化' : '确认主机指纹'),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('${challenge.host}:${challenge.port}'),
-                    const SizedBox(height: 14),
-                    Text(
-                      '算法',
-                      style: TextStyle(
-                        color: context.shelly.onSurface3,
-                        fontSize: 11,
-                      ),
-                    ),
-                    SelectableText(
-                      challenge.algorithm,
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 12,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    if (challenge.previousFingerprint != null) ...[
-                      Text(
-                        '已保存的 SHA256 指纹',
-                        style: TextStyle(
-                          color: context.shelly.onSurface3,
-                          fontSize: 11,
-                        ),
-                      ),
-                      SelectableText(
-                        challenge.previousFingerprint!,
-                        style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    Text(
-                      challenge.isChanged ? '服务器当前提供的 SHA256 指纹' : 'SHA256 指纹',
-                      style: TextStyle(
-                        color: context.shelly.onSurface3,
-                        fontSize: 11,
-                      ),
-                    ),
-                    SelectableText(
-                      challenge.fingerprint,
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 11,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      challenge.isChanged
-                          ? '连接已阻止。请先通过可信渠道核对新指纹，再返回设置删除旧记录。'
-                          : '请通过可信渠道核对指纹。接受后，该算法的指纹会保存到本机。',
-                      style: TextStyle(
-                        color: challenge.isChanged
-                            ? Theme.of(context).colorScheme.error
-                            : context.shelly.onSurface2,
-                        fontSize: 11.5,
-                        height: 1.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              actions: challenge.isChanged
-                  ? [
-                      FilledButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('阻止连接'),
-                      ),
-                    ]
-                  : [
-                      TextButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('拒绝'),
-                      ),
-                      FilledButton(
-                        onPressed: () => Navigator.pop(context, true),
-                        child: const Text('信任并继续'),
-                      ),
-                    ],
-            ),
-          ),
-        ) ??
-        false;
-  }
-
   Widget _buildMenu(BuildContext context) {
     final colors = context.shelly;
     final items = [
@@ -705,11 +615,7 @@ class _TerminalScreenState extends State<TerminalScreen>
         Icons.speed_rounded,
         '状态',
         false,
-        () => showServerStatusDialog(
-          context,
-          host: widget.server,
-          session: _session,
-        ),
+        () => showServerStatusDialog(context, host: _server, session: _session),
       ),
       (
         Icons.notes_rounded,
@@ -720,7 +626,7 @@ class _TerminalScreenState extends State<TerminalScreen>
           onInsert: _insertCommand,
           onRun: _confirmAndRunCommand,
           repository: widget.snippets,
-          hostId: widget.server.id,
+          hostId: _server.id,
         ),
       ),
       (
@@ -733,7 +639,7 @@ class _TerminalScreenState extends State<TerminalScreen>
           onRun: _confirmAndRunCommand,
           repository: widget.history,
           snippets: widget.snippets,
-          hostId: widget.server.id,
+          hostId: _server.id,
         ),
       ),
     ];
@@ -852,22 +758,6 @@ class _TerminalScreenState extends State<TerminalScreen>
     _terminalFocus.requestFocus();
   }
 
-  void _recordCommand(String command) {
-    unawaited(_persistCommand(command));
-  }
-
-  Future<void> _persistCommand(String command) async {
-    try {
-      await widget.history.record(
-        hostId: widget.server.id,
-        sessionId: _historySessionId,
-        command: command,
-      );
-    } on HistoryRepositoryException catch (error) {
-      if (mounted) _message(error.message);
-    }
-  }
-
   Future<void> _confirmAndRunCommand(String command) async {
     final approved = await showDialog<bool>(
       context: context,
@@ -892,7 +782,10 @@ class _TerminalScreenState extends State<TerminalScreen>
     if (approved == true && mounted) _runCommand(command);
   }
 
-  Future<void> _requestExit() async {
+  /// Back dismisses whatever is open on top of the terminal first; with nothing
+  /// left it leaves the page. The session keeps running — stopping it is the
+  /// device list's 停止 button or the notification's 断开 action.
+  void _requestExit() {
     if (MediaQuery.viewInsetsOf(context).bottom > 0) {
       FocusManager.instance.primaryFocus?.unfocus();
       return;
@@ -905,31 +798,7 @@ class _TerminalScreenState extends State<TerminalScreen>
       _closeAgent(restoreTerminalFocus: false);
       return;
     }
-    if (!_session.isConnected) {
-      await _session.disconnect();
-      if (mounted) Navigator.pop(context);
-      return;
-    }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('断开 SSH 连接？'),
-        content: const Text('当前远程 shell 将被关闭。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('断开'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    await _session.disconnect();
-    if (mounted) Navigator.pop(context);
+    Navigator.pop(context);
   }
 
   void _handleExtraKey(TerminalExtraKey key) {

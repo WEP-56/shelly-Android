@@ -11,6 +11,7 @@ import '../../app/app_theme.dart';
 import '../../app/models.dart';
 import '../../core/ssh/ssh_session_controller.dart';
 import '../../ui/shelly_icon_button.dart';
+import '../../ui/text_prompt_dialog.dart';
 import 'sftp_browser_controller.dart';
 import 'sftp_session.dart';
 import 'sftp_transfer_controller.dart';
@@ -624,51 +625,8 @@ Future<String?> _promptName(
   required String title,
   String initial = '',
 }) async {
-  final result = await showDialog<String>(
-    context: context,
-    builder: (context) => _NameDialog(title: title, initial: initial),
-  );
+  final result = await promptForText(context, title: title, initial: initial);
   return result == null || result.isEmpty ? null : result;
-}
-
-class _NameDialog extends StatefulWidget {
-  const _NameDialog({required this.title, required this.initial});
-
-  final String title;
-  final String initial;
-
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
-}
-
-class _NameDialogState extends State<_NameDialog> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
-  );
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title),
-      content: TextField(controller: _controller, autofocus: true),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, _controller.text.trim()),
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
 }
 
 class _TransferTile extends StatelessWidget {

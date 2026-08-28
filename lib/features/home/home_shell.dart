@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_theme.dart';
 import '../../app/models.dart';
+import '../../core/session/ssh_session_registry.dart';
 import '../../core/storage/app_services.dart';
 import '../../features/hosts/application/host_controller.dart';
 import '../../features/hosts/data/host_repository.dart';
@@ -18,6 +19,7 @@ enum HomeTab { servers, settings }
 class HomeShell extends StatefulWidget {
   const HomeShell({
     required this.services,
+    required this.sessions,
     required this.themePreference,
     required this.settings,
     required this.appLock,
@@ -27,6 +29,7 @@ class HomeShell extends StatefulWidget {
   });
 
   final AppServices services;
+  final SshSessionRegistry sessions;
   final ThemePreference themePreference;
   final AppSettings settings;
   final AppLockController appLock;
@@ -53,17 +56,19 @@ class _HomeShellState extends State<HomeShell> {
     super.dispose();
   }
 
+  /// Opens the terminal for [server], starting the session first when it is not
+  /// running. The session itself belongs to the registry, so the page is only a
+  /// view of it.
   void _openTerminal(HostProfile server) {
+    final entry = widget.sessions.start(server);
     Navigator.of(context).push(
       PageRouteBuilder<void>(
         transitionDuration: const Duration(milliseconds: 340),
         reverseTransitionDuration: const Duration(milliseconds: 240),
         pageBuilder: (context, animation, secondaryAnimation) {
           return TerminalScreen(
-            server: server,
-            connectionFactory: widget.services.sshConnections,
-            keepAlive: widget.settings.keepAlive,
-            autoReconnect: widget.settings.autoReconnect,
+            entry: entry,
+            sessions: widget.sessions,
             terminalWakeLock: widget.settings.terminalWakeLock,
             fontSize: widget.settings.fontSize,
             cursorBlink: widget.settings.cursorBlink,
@@ -96,6 +101,14 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  void _toggleSession(HostProfile server) {
+    if (widget.sessions.contains(server.id)) {
+      unawaited(widget.sessions.stop(server.id));
+      return;
+    }
+    widget.sessions.start(server);
+  }
+
   Future<String?> _saveServer(HostSaveRequest request) async {
     try {
       await _hosts.save(request);
@@ -110,6 +123,9 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _persistDelete(HostProfile server) async {
+    // A deleted device must not keep a session, or the notification would list a
+    // host that no longer exists.
+    await widget.sessions.stop(server.id);
     try {
       await _hosts.delete(server);
       if (!mounted) return;
@@ -181,14 +197,21 @@ class _HomeShellState extends State<HomeShell> {
                     child: _tab == HomeTab.servers
                         ? ListenableBuilder(
                             key: const ValueKey('servers'),
-                            listenable: _hosts,
+                            listenable: Listenable.merge([
+                              _hosts,
+                              widget.sessions,
+                            ]),
                             builder: (context, child) => _buildHostList(),
                           )
                         : ListenableBuilder(
                             key: const ValueKey('settings'),
-                            listenable: _hosts,
+                            listenable: Listenable.merge([
+                              _hosts,
+                              widget.sessions,
+                            ]),
                             builder: (context, child) => SettingsView(
                               settings: widget.settings,
+                              sessions: widget.sessions,
                               knownHosts: widget.services.knownHosts,
                               agentSettings: widget.services.agentSettings,
                               agentSessions: widget.services.agentSessions,
@@ -265,7 +288,9 @@ class _HomeShellState extends State<HomeShell> {
       ),
       HostListStatus.ready => ServerListView(
         servers: _hosts.hosts,
+        sessions: widget.sessions,
         onConnect: _openTerminal,
+        onToggle: _toggleSession,
         onSave: _saveServer,
         onDelete: _deleteServer,
         appLock: widget.appLock,

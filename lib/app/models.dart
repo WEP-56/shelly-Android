@@ -94,6 +94,10 @@ class AppSettings {
     this.haptics = true,
     this.terminalWakeLock = true,
     this.globalWakeLock = false,
+    this.backgroundService = false,
+    this.tmuxAuto = false,
+    this.tmuxShowSelector = true,
+    this.tmuxSessionName = 'shelly',
     this.extraKeys = defaultTerminalExtraKeys,
   });
 
@@ -114,6 +118,19 @@ class AppSettings {
 
   /// Keeps the screen awake everywhere in the app.
   final bool globalWakeLock;
+
+  /// Runs the Android foreground service so backgrounded sessions stay
+  /// connected. Off by default: it costs an ongoing notification.
+  final bool backgroundService;
+
+  /// Attaches every new shell to tmux, so work survives a dropped link.
+  final bool tmuxAuto;
+
+  /// Asks which tmux session to attach to when the remote already has some.
+  final bool tmuxShowSelector;
+
+  /// The session name used when creating one, and when the selector is off.
+  final String tmuxSessionName;
   final List<TerminalExtraKey> extraKeys;
 
   AppSettings copyWith({
@@ -127,6 +144,10 @@ class AppSettings {
     bool? haptics,
     bool? terminalWakeLock,
     bool? globalWakeLock,
+    bool? backgroundService,
+    bool? tmuxAuto,
+    bool? tmuxShowSelector,
+    String? tmuxSessionName,
     List<TerminalExtraKey>? extraKeys,
   }) {
     return AppSettings(
@@ -140,6 +161,10 @@ class AppSettings {
       haptics: haptics ?? this.haptics,
       terminalWakeLock: terminalWakeLock ?? this.terminalWakeLock,
       globalWakeLock: globalWakeLock ?? this.globalWakeLock,
+      backgroundService: backgroundService ?? this.backgroundService,
+      tmuxAuto: tmuxAuto ?? this.tmuxAuto,
+      tmuxShowSelector: tmuxShowSelector ?? this.tmuxShowSelector,
+      tmuxSessionName: tmuxSessionName ?? this.tmuxSessionName,
       extraKeys: extraKeys ?? this.extraKeys,
     );
   }
@@ -156,6 +181,10 @@ class AppSettings {
     'haptics': haptics,
     'terminalWakeLock': terminalWakeLock,
     'globalWakeLock': globalWakeLock,
+    'backgroundService': backgroundService,
+    'tmuxAuto': tmuxAuto,
+    'tmuxShowSelector': tmuxShowSelector,
+    'tmuxSessionName': tmuxSessionName,
     'extraKeys': [for (final key in extraKeys) key.id],
   };
 
@@ -171,6 +200,10 @@ class AppSettings {
       haptics: json['haptics'] as bool? ?? true,
       terminalWakeLock: json['terminalWakeLock'] as bool? ?? true,
       globalWakeLock: json['globalWakeLock'] as bool? ?? false,
+      backgroundService: json['backgroundService'] as bool? ?? false,
+      tmuxAuto: json['tmuxAuto'] as bool? ?? false,
+      tmuxShowSelector: json['tmuxShowSelector'] as bool? ?? true,
+      tmuxSessionName: json['tmuxSessionName'] as String? ?? 'shelly',
       extraKeys: parseTerminalExtraKeyOrder(json['extraKeys']),
     );
   }

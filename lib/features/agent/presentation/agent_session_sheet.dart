@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../app/app_theme.dart';
 import '../../../ui/settings_tiles.dart';
+import '../../../ui/text_prompt_dialog.dart';
 import '../application/agent_controller.dart';
 import '../data/agent_session_repository.dart';
 
@@ -149,62 +150,14 @@ Future<String?> showAgentSessionTitleDialog(
   BuildContext context,
   String current,
 ) async {
-  final result = await showDialog<String>(
-    context: context,
-    builder: (context) => _TitleDialog(current: current),
+  final result = await promptForText(
+    context,
+    title: '重命名会话',
+    initial: current,
+    maxLength: 60,
   );
-  if (result == null) return null;
-  final title = result.trim();
-  if (title.isEmpty || title == current) return null;
-  return title;
-}
-
-/// The dialog owns its [TextEditingController].
-///
-/// `showDialog` completes on pop while the dialog subtree is still mounted for
-/// the exit transition, so disposing the controller right after the await would
-/// tear it down under a live [TextField] and trip `_dependents.isEmpty` when the
-/// route unmounts.
-class _TitleDialog extends StatefulWidget {
-  const _TitleDialog({required this.current});
-
-  final String current;
-
-  @override
-  State<_TitleDialog> createState() => _TitleDialogState();
-}
-
-class _TitleDialogState extends State<_TitleDialog> {
-  late final _controller = TextEditingController(text: widget.current);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('重命名会话'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        maxLength: 60,
-        decoration: const InputDecoration(border: OutlineInputBorder()),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, _controller.text),
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
+  if (result == null || result.isEmpty || result == current) return null;
+  return result;
 }
 
 Future<bool> _confirmDelete(BuildContext context, String title) async {

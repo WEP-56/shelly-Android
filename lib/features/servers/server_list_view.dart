@@ -6,6 +6,9 @@ import 'package:flutter/services.dart';
 import '../../app/app_theme.dart';
 import '../../app/models.dart';
 import '../../core/security/app_lock_settings.dart';
+import '../../core/session/ssh_session_registry.dart';
+import '../../core/ssh/ssh_models.dart';
+import '../../ui/shelly_icon_button.dart';
 import '../security/application/app_lock_controller.dart';
 import '../security/presentation/app_lock_gate.dart';
 
@@ -14,7 +17,9 @@ typedef HostSaveCallback = Future<String?> Function(HostSaveRequest request);
 class ServerListView extends StatelessWidget {
   const ServerListView({
     required this.servers,
+    required this.sessions,
     required this.onConnect,
+    required this.onToggle,
     required this.onSave,
     required this.onDelete,
     required this.appLock,
@@ -22,7 +27,14 @@ class ServerListView extends StatelessWidget {
   });
 
   final List<HostProfile> servers;
+
+  /// Read for the per-device status dot and for whether the button starts or
+  /// stops. The caller rebuilds this view when the registry changes.
+  final SshSessionRegistry sessions;
   final ValueChanged<HostProfile> onConnect;
+
+  /// Starts the session, or stops it when one is already running.
+  final ValueChanged<HostProfile> onToggle;
   final HostSaveCallback onSave;
   final ValueChanged<HostProfile> onDelete;
 
@@ -39,7 +51,9 @@ class ServerListView extends StatelessWidget {
         for (var index = 0; index < servers.length; index++) ...[
           _ServerCard(
             server: servers[index],
+            entry: sessions[servers[index].id],
             onTap: () => onConnect(servers[index]),
+            onToggle: () => onToggle(servers[index]),
             onLongPress: () => _showActions(context, servers[index]),
           ),
           if (index != servers.length - 1) const SizedBox(height: 10),
@@ -62,7 +76,7 @@ class ServerListView extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 14),
             child: Text(
-              '点击进入终端 · 长按管理设备',
+              '点击进入终端 · 长按管理设备 · 右侧按钮启动/停止',
               textAlign: TextAlign.center,
               style: TextStyle(color: colors.onSurface3, fontSize: 10.5),
             ),
@@ -172,17 +186,24 @@ enum _ServerAction { connect, edit, copy, delete }
 class _ServerCard extends StatelessWidget {
   const _ServerCard({
     required this.server,
+    required this.entry,
     required this.onTap,
+    required this.onToggle,
     required this.onLongPress,
   });
 
   final HostProfile server;
+
+  /// The running session for this device, or null when it is stopped.
+  final SshSessionEntry? entry;
   final VoidCallback onTap;
+  final VoidCallback onToggle;
   final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.shelly;
+    final entry = this.entry;
     return Material(
       color: colors.surface,
       shape: RoundedRectangleBorder(
@@ -196,7 +217,7 @@ class _ServerCard extends StatelessWidget {
         child: SizedBox(
           height: 68,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 15),
+            padding: const EdgeInsets.fromLTRB(15, 0, 6, 0),
             child: Row(
               children: [
                 Container(
@@ -229,7 +250,9 @@ class _ServerCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${server.host}:${server.port}  ·  ${server.username}',
+                        entry == null
+                            ? '${server.host}:${server.port}  ·  ${server.username}'
+                            : '${server.host}:${server.port}  ·  ${entry.session.state.label}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -245,9 +268,20 @@ class _ServerCard extends StatelessWidget {
                   width: 6,
                   height: 6,
                   decoration: BoxDecoration(
-                    color: colors.primary,
+                    color: _statusColor(context, entry?.session.state),
                     shape: BoxShape.circle,
                   ),
+                ),
+                // Sessions outlive the terminal page, so starting and stopping is
+                // explicit rather than a side effect of navigating.
+                ShellyIconButton(
+                  icon: entry == null
+                      ? Icons.play_arrow_rounded
+                      : Icons.stop_rounded,
+                  tooltip: entry == null ? '启动' : '停止',
+                  size: 19,
+                  dimension: 40,
+                  onPressed: onToggle,
                 ),
               ],
             ),
@@ -255,6 +289,17 @@ class _ServerCard extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  Color _statusColor(BuildContext context, SshConnectionState? state) {
+    final colors = context.shelly;
+    return switch (state) {
+      null => colors.line,
+      SshConnectionState.connected => colors.primary,
+      SshConnectionState.failed => Theme.of(context).colorScheme.error,
+      SshConnectionState.disconnected => colors.onSurface3,
+      _ => colors.onSurface2,
+    };
   }
 }
 

@@ -5,18 +5,30 @@
          request; the lock degrades through AppLockAuthenticator when the device
          has no usable biometric or device credential.
 
+         FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC and POST_NOTIFICATIONS
+         serve the optional "后台保持连接" setting: the foreground service keeps the
+         SSH sockets alive while the app is backgrounded, and its ongoing
+         notification is what Android requires in exchange. The setting is off by
+         default, and with it off the service never starts and POST_NOTIFICATIONS
+         is never requested. The notification carries only the host name and
+         user@host:port — never commands, paths or secrets, because it also shows
+         on the lock screen.
+
          Deliberately absent:
          - REQUEST_INSTALL_PACKAGES: update checking only opens the release page
            in a browser; the app never downloads or installs an APK.
          - READ/WRITE_EXTERNAL_STORAGE and MANAGE_EXTERNAL_STORAGE: uploads and
            downloads go through the Android document picker (SAF), which grants
            access per user selection.
-         - POST_NOTIFICATIONS: the app posts no notifications and runs no
-           foreground service.
+         - WAKE_LOCK: the screen wakelock uses FLAG_KEEP_SCREEN_ON, which needs
+           no permission; the app takes no partial CPU wakelock.
          - USE_FINGERPRINT: superseded by USE_BIOMETRIC on API 28+, and the app
            lock also accepts the device PIN/pattern/password. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="Shelly"
         android:name="${applicationName}"
@@ -43,6 +55,13 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Started only from MainActivity's own method channel, and its
+             notification actions come back as same-process broadcasts, so it is
+             never exported. -->
+        <service
+            android:name=".SessionForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

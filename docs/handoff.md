@@ -1,6 +1,6 @@
 # Shelly Android Handoff
 
-更新日期：2026-08-20
+更新日期：2026-08-28
 
 这份文档供下一个会话直接接手。用户已经在 Android 真机上验证当前 SSH 与
 xterm 终端切片，反馈为“无任何问题”。仓库为
@@ -87,6 +87,112 @@ ServerBox 主体为 AGPL-3.0；其中 `packages/xterm` 和 `packages/dartssh2` �
 `lib/core/system/wakelock_coordinator.dart`、
 `lib/features/terminal/connection_diagnostics_sheet.dart`。
 
+### 后台增强与多会话（`docs/new-todo.md` 第 2 节，2026-08-28）
+
+这一节把 Shelly 从"一个页面一条连接"改成"进程持有多条连接、页面只是视图"，2.1–2.4
+全部完成。**这是本轮最大的架构改动，接手前先读懂这一小节。**
+
+会话所有权（2.1 第 4 条 + 2.2）：
+
+- `lib/core/session/ssh_session_registry.dart` 是全进程唯一的会话表。
+  `SshSessionEntry` 持有 `HostProfile`、`SshSessionController`、
+  `TerminalSessionAdapter`（终端缓冲）、`startedAt`、`historySessionId`、
+  `hasUi`、`tmuxSession`/`tmuxAvailable`。`start(host)` 幂等（已在跑就返回原
+  entry），`stop(hostId)` 是**唯一**的释放路径，`stopAll()` 供通知动作和
+  `paused` 使用。
+- 注册表在 `ShellyApp._initialize()` 里创建，`applySettings()` 跟着设置变化走。
+  host key 确认和 tmux 选择器改由 `_navigatorKey` 弹出（
+  `lib/ui/host_key_prompt.dart`、`lib/ui/tmux_session_sheet.dart`）——会话已经不属于
+  某个页面，不能再依赖页面的 `BuildContext`。拿不到 context 时 host key 一律返回
+  `false`，**没人回答不等于信任**。
+- 命令历史记录搬进注册表（`_recordCommand` + `entry.historySessionId`），所以没有
+  UI 的会话照样记历史。`TerminalSessionAdapter.onInputError` /
+  `onCommandSubmitted` 由 `final` 改为可写字段：适配器比页面活得久，页面挂载时挂
+  钩、销毁时置空。
+- 设备列表（`server_list_view.dart`）右侧多了启动/停止按钮和状态点，副标题在会话运
+  行时显示 `state.label`；点卡片仍是进终端。删除设备前先 `stop()`，否则通知里会留
+  下一台已经不存在的主机。`home_shell.dart` 用
+  `Listenable.merge([_hosts, sessions])` 让两个 tab 都跟着注册表刷新。
+- **终端页返回不再断开连接**。`terminal_screen.dart` 现在是
+  `TerminalScreen(entry:, sessions:)`：返回键依次收键盘 → 关菜单 → 关 Agent 面板 →
+  退出页面，会话继续跑。页面里原来的 `SshSessionController` 构造、host key 对话框、
+  历史记录和"确认断开"对话框都删掉了。它监听注册表，会话被别处停掉（设备列表的停
+  止、通知里的断开）时自动 `pop`。
+
+前台服务（2.1 前 3 条）：
+
+- `android/app/src/main/kotlin/com/wep56/shelly_android/SessionForegroundService.kt`：
+  全程用 `NotificationCompat` / `NotificationChannelCompat` / `ServiceCompat`，所以
+  没有一处 API level 分支。单会话通知显示主机名 + `user@host:port` + 状态，带
+  `setUsesChronometer` 计时和"断开"动作；多会话走 `InboxStyle`，超过 5 条折叠成
+  "还有 N 个会话"，两种布局都带"全部断开"。`setOngoing` + `setOnlyAlertOnce`。
+- **权限被拒绝时优雅退化**：`notificationsAllowed()` 同时看 API 33+ 的运行时授权和
+  `areNotificationsEnabled()`；不满足就在 `onStartCommand` 里直接 `stopSelf()`，绝不
+  在没有通知的情况下调 `startForeground`。Dart 侧
+  `SshSessionRegistry.notificationPermissionMissing` 置位，设置页多出一行"后台保持
+  连接未生效"。**不要**为了"让开关看起来生效"去掉这个分支。
+- 通知动作走 `PendingIntent.getService` → 同进程
+  `sendBroadcast(...setPackage(packageName))` → `MainActivity` 里用
+  `ContextCompat.RECEIVER_NOT_EXPORTED` 注册的接收器 → `channel.invokeMethod`。这样
+  点"断开"不会把应用拽到前台，也没有对外暴露的组件。
+- 方法通道 `com.wep56.shelly_android/background`（
+  `lib/core/background/background_service_channel.dart` ↔ `MainActivity.kt`）：
+  Flutter→原生 `startService` / `stopService` / `updateSessions(payload)` /
+  `isServiceRunning` / `hasNotificationPermission` /
+  `requestNotificationPermission`；原生→Flutter `disconnectSession` /
+  `stopAllConnections`。`requestNotificationPermission` 在 API < 33 上返回 false
+  （没有可申请的东西），API 33+ 走 `ActivityCompat.requestPermissions` +
+  `onRequestPermissionsResult` 完成挂起的 `MethodChannel.Result`。
+- payload 只有 `{"sessions":[{id,title,subtitle,startTimeMs,status}]}`，由
+  `SshSessionEntry.toNotificationJson()` 生成，原生也只读这五个字段。**通知会出现在
+  锁屏上，所以永远不放命令、路径、目录或任何密钥。**
+- `_sync()` 用 `_syncing`/`_syncQueued` 串行化（照
+  `WakelockCoordinator._drain()` 的写法），`_lastPayload` 去重；开关关闭或会话为空
+  时只调 `stopService()`，**权限查询和申请都在这个分支之后**，所以关着开关时一次通
+  知权限都不会申请。
+
+生命周期（2.3）：
+
+- 终端页 `resumed`：`entry.hasUi = true` + `session.checkHealth()` + 恢复终端焦点；
+  `paused`：`entry.hasUi = false`。注册表在 `resumed` 时给所有 `hasUi == false` 的
+  会话补一次 `checkHealth()`，后台里死掉的连接不会在设备列表上继续显示"已连接"。
+- **2.1 第 4 条和 2.3 第 2 条字面上冲突**（一个说返回不断开，一个说离开终端页由开关
+  决定），取舍是：**返回键一律不断开**，开关管的是"应用退到后台"——关时 `paused`
+  触发 `stopAll()`（对齐 2.5 的"关闭开关后回桌面即断开"），开时保留连接并由前台服务
+  托管。后续不要按字面把返回键断开加回来。
+- 自愈：服务一律 `START_NOT_STICKY`（会话只存在于本进程，被系统重建的服务只可能显
+  示死会话），注册表构造时无条件先 `stopService()` 一次，清掉上一个进程留下的通知。
+
+tmux（2.4）：
+
+- `lib/core/tmux/tmux_commands.dart` + `tmux_launcher.dart`，注册表在
+  `→ connected` 状态迁移上触发。比 `example` 简单一层：`tmux new-session -A -s <name>`
+  一条命令就是"有则接入、无则新建"，活动窗口由 tmux 自己恢复，所以**不需要**
+  `tmux_launch_plan.dart` 那套 window index 状态。
+- 重连时用 `entry.tmuxSession` 记住的会话名直接接入，不再弹选择器——后台重连时弹
+  sheet 是没人看得见的。
+- 远端没有 tmux（`command -v tmux` 为空）时写一行"远端没有安装 tmux，已退回普通
+  shell。"并把 `entry.tmuxAvailable` 置 false，重连不再重复探测。为此
+  `SshSessionController._emitNotice` 改名为公开的 `emitNotice`。
+- `list-sessions` 的 stderr 被**故意**忽略：没有 server 在跑时 tmux 往 stderr 写
+  "no server running"，那是正常答案不是失败。
+
+设置项：`AppSettings.backgroundService = false`、`tmuxAuto = false`、
+`tmuxShowSelector = true`、`tmuxSessionName = 'shelly'`，都随 JSON 持久化。UI 在
+设置 → 连接（后台保持连接 + 未生效提示）和新的 tmux 分组。
+
+新增文件：`lib/core/session/ssh_session_registry.dart`、
+`lib/core/background/background_service_channel.dart`、
+`lib/core/tmux/tmux_commands.dart`、`lib/core/tmux/tmux_launcher.dart`、
+`lib/ui/host_key_prompt.dart`、`lib/ui/tmux_session_sheet.dart`、
+`android/app/src/main/kotlin/com/wep56/shelly_android/SessionForegroundService.kt`。
+改动文件：`AndroidManifest.xml`、`MainActivity.kt`、`lib/app/models.dart`、
+`lib/app/shelly_app.dart`、`lib/core/ssh/ssh_session_controller.dart`、
+`lib/core/terminal/terminal_session_adapter.dart`、
+`lib/features/home/home_shell.dart`、`lib/features/servers/server_list_view.dart`、
+`lib/features/settings/settings_view.dart`、
+`lib/features/terminal/terminal_screen.dart`。
+
 ### xterm 与远程 shell
 
 - `TerminalScreen` 已移除隐藏 `TextField`、临时输出列表、手写 prompt 和闪烁光标。
@@ -149,6 +255,11 @@ xterm:
 按照 `AGENTS.md`，代理没有自行运行 `flutter test`、Gradle/release build 或管理
 模拟器；后续会话也不要默认扩大验证范围。
 
+`new-todo` 第 2 节（2026-08-28）代理侧跑了：`dart format lib`、`flutter analyze`
+（`No issues found!`）、`flutter build apk --debug`（成功，用来确认 Kotlin 服务和
+manifest 能编过）和 `flutter test`（1 个既有测试通过）。前台服务、通知、后台存活、
+多设备并行和 tmux 的**行为**一项都没有在真机上验证过。
+
 第 9 节 Agent 切片的代理侧检查结果（2026-08-20）：
 
 - `dart format lib`、`flutter analyze`（含 `test/`）：`No issues found!`。
@@ -178,6 +289,12 @@ xterm:
   `showAgentSessionTitleDialog`）都改成了这种写法。用户将手动重测“修改命令”。
 
 后续新增此类对话框时不要再在 `await showDialog(...)` 之后直接 dispose controller。
+2026-08-28 又在“默认会话名”上踩了同一个坑（`ChangeNotifier was used after being
+disposed`，随后设置页整屏红并抛 `'child.owner == owner': is not true`），于是把单行
+文本输入统一抽到 `lib/ui/text_prompt_dialog.dart` 的 `promptForText`：对话框自己持有
+controller。设置页 tmux 会话名、SFTP 新建/重命名、Agent 会话重命名都走它，**新增单行
+输入框请直接复用，不要再写第四份**。用户已在真机重测这两个报错，确认修复，并据此验收
+第 2 节。
 
 ## 当前明确未完成工作
 
@@ -377,12 +494,16 @@ UI 接入：
 2. `docs/new-todo.md` 第 1 节“连接稳定”**已在 2026-08-21 完成**（1.1–1.6，实现见上文
    “连接稳定”小节），但 1.7 的真机验收还没做，等用户按“`new-todo` 第 1 节需要在
    Android 上手测的流程”回报结果；如果仍会断，先看“连接诊断”里的事件再改代码。
-3. 之后按 `new-todo.md` 第 4 节的顺序做：3.1 清理假开关（`compression` 直接删、
-   `sound` / `haptics` / “SSH 密钥”假数据 / 开源许可行）→ 第 2 节后台增强（前台服务 +
-   会话注册表 + 方法通道）→ 3.2 设置补全 → 3.3 功能补全。本轮绝大多数做法都能在
+3. `docs/new-todo.md` 第 2 节"后台增强"**已在 2026-08-28 完成**（2.1–2.4，实现见上文
+   "后台增强与多会话"小节），2.5 的真机验收还没做，等用户按本文件末尾的"`new-todo`
+   第 2 节需要在 Android 上手测的流程"回报结果。
+4. 之后按 `new-todo.md` 第 4 节的顺序做：3.1 清理假开关（`compression` 直接删、
+   `sound` / `haptics` / "SSH 密钥"假数据 / 开源许可行）→ 3.2 设置补全 →
+   3.3 功能补全。注意 3.3 的"多会话标签"已经有一半地基了（`SshSessionRegistry` 能同
+   时跑多条会话），缺的只是终端页之间的标签切换 UI。本轮绝大多数做法都能在
    `example/`（ServerBox）里找到已跑通的参考，`new-todo.md` 每条都给了文件和行号；
    只看思路不复制 AGPL 代码。
-4. 完成后只做 `dart format`、`flutter analyze`，再交给用户做真机验证。
+5. 完成后只做 `dart format`、`flutter analyze`，再交给用户做真机验证。
 
 ## 正式版本发布阶段（用户 2026-08-20 追加要求）
 
@@ -412,10 +533,15 @@ UI 接入：
   的 manifest 里，release APK 合并后没有网络权限，SSH、Provider 和更新检查在正式
   包里会全部失败。这是本次最关键的修复。
 - manifest 里用注释写明了故意不申请的权限：`REQUEST_INSTALL_PACKAGES`（不下载、
-  不安装 APK）、读写外部存储（上传下载走 SAF 文件选择器）、`POST_NOTIFICATIONS`
-  （没有通知和前台服务）、`USE_FINGERPRINT`（已废弃，由 `USE_BIOMETRIC` 覆盖）。
-  第 10 节完成后补上了 `USE_BIOMETRIC`，它同样是 normal 权限，没有运行时弹窗。
-- 因此应用没有任何运行时权限申请。SAF 取消（返回 null）和打开选择器失败都已在
+  不安装 APK）、读写外部存储（上传下载走 SAF 文件选择器）、`WAKE_LOCK`（屏幕常亮用
+  `FLAG_KEEP_SCREEN_ON`，不取 CPU wakelock）、`USE_FINGERPRINT`（已废弃，由
+  `USE_BIOMETRIC` 覆盖）。第 10 节完成后补上了 `USE_BIOMETRIC`，它同样是 normal
+  权限，没有运行时弹窗。
+- `new-todo` 第 2 节又补上了 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`
+  和 `POST_NOTIFICATIONS`，服务于"后台保持连接"。前两个是 normal 权限；
+  `POST_NOTIFICATIONS` 是**应用唯一的运行时权限**，只在开关打开且有会话时申请，被拒
+  绝时服务 `stopSelf()` 并在设置页显示"未生效"。
+- 除此之外应用没有运行时权限申请。SAF 取消（返回 null）和打开选择器失败都已在
   `sftp_drawer.dart` 的 `_pickUpload`/`_download` 里给出可读提示；没有生物识别硬件
   或未录入时由 `AppLockAuthenticator` 给出可读提示并允许关闭应用锁。
 - `<queries>` 增加了 `VIEW` + `https` 意图，供 url_launcher 在 API 30+ 解析浏览器。
@@ -493,8 +619,8 @@ UI 接入：
 
 ### 更新检查需要在 Android 上手测的流程
 
-1. 设置 → 关于，确认“版本”显示真实的 `1.1.0 (2)` 而不是硬编码文本。
-2. 点“检查更新”，仓库已有 v1.1.0 时应提示“已是最新版本”。
+1. 设置 → 关于，确认“版本”显示真实的 `1.2.0 (3)` 而不是硬编码文本。
+2. 点“检查更新”，仓库已有 v1.2.0 时应提示“已是最新版本”。
 3. 把 `pubspec.yaml` 版本临时改小（或安装旧包）后再检查，确认弹出新版本对话框，
    点“打开 Release 页面”会跳到系统浏览器的 release 页。
 4. 飞行模式下检查，确认提示“无法连接 GitHub”并可重试，界面不卡住。
@@ -502,7 +628,12 @@ UI 接入：
 
 ## 不要破坏的边界
 
-- Widget 不得直接构造或保存 raw `SSHClient`、shell、SFTP client 或 socket。
+- Widget 不得直接构造或保存 raw `SSHClient`、shell、SFTP client 或 socket。会话由
+  `SshSessionRegistry` 持有，页面只能通过 `SshSessionEntry` 访问；不要让页面再自己
+  `SshSessionController(...)`。
+- 前台服务通知只放主机名和 `user@host:port`，不放命令、路径、目录或任何密钥——它会
+  出现在锁屏上。
+- 没有 `POST_NOTIFICATIONS` 时不得调用 `startForeground`，也不得让开关显示为已生效。
 - 不得关闭 host-key signature verification，也不得为变更指纹添加“忽略”选项。
 - 密码、私钥、passphrase、Provider key 不得进入 SQLite、日志、Agent 上下文或
   terminal snapshot。
@@ -716,3 +847,68 @@ Read 工具：
 
 17. 查看 logcat 和"连接诊断"的复制内容，确认里面只有状态、阶段和异常类名，没有命令
     内容、路径、密码、私钥或 passphrase。
+
+## `new-todo` 第 2 节需要在 Android 上手测的流程
+
+用户已于 2026-08-28 按下面的清单在真机上跑完并验收通过（唯一发现的缺陷是上面那个
+对话框 controller 生命周期问题，修复后重测通过），版本随之发布为 `v1.2.0`。清单保留
+下来给后续回归用。
+
+代理只跑了 `dart format lib`、`flutter analyze`（`No issues found!`）、
+`flutter build apk --debug`（成功）和 `flutter test`（1 个既有测试通过）。
+**前台服务、常驻通知、通知权限拒绝、多设备并行、返回键行为和 tmux 续接没有任何一项
+是代理在真机上验证的。** 请按下面的顺序测。
+
+多设备与启动/停止（对应 2.1 第 4 条）：
+
+1. 设备列表上点某台机器右侧的 ▶：确认它开始连接，副标题从 `host:port · user` 变成
+   状态文字（正在连接 → 已连接），左侧状态点变成主题色。
+2. 再点两台机器的 ▶，确认三台**同时**保持连接，状态点各自独立。
+3. 点卡片进终端，按返回键：确认退出到设备列表后这台机器**仍然是已连接**，再进去时
+   之前的输出（scrollback）还在、可以直接继续输入。
+4. 在终端页里依次测返回键的四层：软键盘弹着时按返回只收键盘；打开操作菜单时只关菜
+   单；打开 Agent 面板时只关面板；都关掉后才退出页面。全程连接不断。
+5. 点 ■ 停止其中一台，确认它变回未连接（状态点灰）、终端会话真的断了；如果此时正停
+   在这台机器的终端页，确认页面自动退出。
+6. 长按删除一台正在连接的设备，确认会话被一起停掉，通知里不再有这台机器。
+
+后台保持连接（对应 2.1、2.2、2.5）：
+
+7. 先确认设置 → 连接 → "后台保持连接"**默认是关的**。保持关闭，连上一台机器后按
+   Home 回桌面：确认**没有**任何常驻通知、**没有**弹通知权限申请；回到应用后会话已
+   断开（这是设计如此）。
+8. 打开"后台保持连接"，连上一台机器：Android 13+ 应弹一次通知权限申请，同意后下拉
+   通知栏应看到常驻通知，显示主机名、`user@host:port`、状态和一个**在走**的计时。
+9. 回桌面 10 分钟再回到应用：通知一直在、计时正确，终端可以直接输入（不能出现"看起
+   来连着但输入没反应"）。
+10. 连上 2–3 台，确认通知折叠成多会话样式（InboxStyle）；连上 6 台以上确认最后一行
+    是"还有 N 个会话"。
+11. 点通知里的"断开"（单会话时）：确认这一台断开、通知消失，**并且应用没有被拉到前
+    台**。
+12. 多会话时点"全部断开"：确认所有会话都断开、通知被移除、设备列表全部变灰。
+13. 关掉"后台保持连接"开关后回桌面：确认立刻断开、无常驻通知。
+14. 在系统设置里**拒绝/关闭** Shelly 的通知权限，再打开开关并启动一台机器：确认应用
+    不崩、没有通知，设置页出现"后台保持连接未生效 · 系统未授予通知权限…"这一行；开
+    关不能显示成已生效。重新授予后确认这行消失、通知恢复。
+15. 从最近任务里划掉应用（杀进程）后重开：确认**没有**残留的常驻通知，设备列表全部
+    是未连接状态。
+
+tmux 续接（对应 2.4）：
+
+16. 设置 → tmux，确认"自动接入 tmux"默认关、"多会话时询问"默认开、默认会话名是
+    `shelly`。
+17. 打开"自动接入 tmux"，连一台**装了 tmux**的机器：确认连上后自动进入 tmux（远端
+    `tmux ls` 能看到 `shelly`）。
+18. 在 tmux 里跑一个长任务（如 `top`），关掉 Wi-Fi 让它断线重连：确认重连后**自动回
+    到同一个 tmux 会话**且任务还在，中途不再弹选择器。
+19. 停止会话再重新启动，远端已有多个 tmux 会话时确认弹出选择器；选"使用普通 shell"
+    确认留在普通 shell，选某个会话确认接入的是它。
+20. 连一台**没装 tmux**的机器：确认终端里出现一行黄色 `[Shelly] 远端没有安装 tmux，
+    已退回普通 shell。`，之后普通 shell 可用；断线重连时**不再**重复这句探测提示。
+21. 改一下默认会话名再新建会话，确认远端创建的是新名字。
+
+安全回归：
+
+22. 在终端里跑几条带路径和密码的命令后下拉通知栏、锁屏看通知：确认通知里**只有**主机
+    名和 `user@host:port`，没有命令、路径、目录或任何密钥。
+23. 查看 logcat，确认前台服务和方法通道的日志里没有命令内容、密码、私钥或 API Key。

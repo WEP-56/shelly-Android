@@ -27,8 +27,12 @@ class TerminalSessionAdapter extends ChangeNotifier {
   static const _flushInterval = Duration(milliseconds: 16);
 
   final SshSessionController _session;
-  final void Function(Object error)? onInputError;
-  final void Function(String command)? onCommandSubmitted;
+
+  /// Set by whoever is showing this terminal, and cleared when it goes away: the
+  /// adapter outlives the terminal page now that the session registry owns it,
+  /// and an input error can only be surfaced while a page is mounted.
+  void Function(Object error)? onInputError;
+  void Function(String command)? onCommandSubmitted;
   final StringBuffer _pendingOutput = StringBuffer();
 
   late final Terminal terminal;
